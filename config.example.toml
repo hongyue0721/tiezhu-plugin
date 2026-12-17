@@ -1,0 +1,37 @@
+[plugin]
+config_version = "1.0.0"
+enabled = true
+adapter_plugin_id = ""
+target_emoji_id = "12951"
+group_whitelist = []
+group_blacklist = []
+
+[notice_rewrite]
+enabled = true
+lookup_timeout_seconds = 2.5
+include_meaning_hint = true
+retaliation_window_seconds = 300
+
+[auto_zhu]
+enabled = true
+prank_chance = 0.68
+meme_chance = 0.60
+retaliate_chance = 0.88
+group_cooldown_seconds = 35
+user_cooldown_seconds = 60
+react_to_media = true
+use_llm_judge = true
+llm_task = "utils"
+llm_timeout_seconds = 8.0
+context_history_limit = 6
+record_to_context = true
+
+[follow_zhu]
+enabled = true
+auto_follow_chance = 0.78
+crowd_bonus_chance = 0.15
+follow_cooldown_seconds = 20
+follow_own_message = true
+keyword_follow_chance = 0.85
+recent_target_ttl_seconds = 120
+record_to_context = true

@@ -1,0 +1,10 @@
+config.toml
+config_back/
+data/
+__pycache__/
+*.py[cod]
+.pytest_cache/
+*.bak
+*.bak-*
+*.log
+.DS_Store
