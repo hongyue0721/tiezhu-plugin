@@ -62,12 +62,12 @@
 | `[plugin]` | `target_emoji_id` | `"12951"` | 目标表情 ID，默认对应 `㊗` |
 | `[plugin]` | `group_whitelist` / `group_blacklist` | `[]` | 按群号启用或屏蔽，黑名单优先 |
 | `[notice_rewrite]` | `retaliation_window_seconds` | `300` | 被人贴 `㊗` 后保持高概率回敬的时间窗口（秒） |
-| `[auto_zhu]` | `prank_chance` / `meme_chance` / `retaliate_chance` | `0.68` / `0.60` / `0.88` | 整活文本、斗图表情包、被贴回敬时的贴 `㊗` 概率 |
-| `[auto_zhu]` | `group_cooldown_seconds` / `user_cooldown_seconds` | `35` / `60` | 旁路自动贴 `㊗` 的群冷却与单人间隔（秒） |
+| `[auto_zhu]` | `prank_chance` / `meme_chance` / `retaliate_chance` | `0.35` / `0.18` / `0.70` | 整活文本、斗图表情包、被贴回敬时的贴 `㊗` 概率 |
+| `[auto_zhu]` | `group_cooldown_seconds` / `user_cooldown_seconds` | `180` / `300` | 旁路自动贴 `㊗` 的群冷却与单人间隔（秒） |
 | `[auto_zhu]` | `use_llm_judge` | `true` | 是否开启轻量模型结合上下文把关 |
-| `[follow_zhu]` | `auto_follow_chance` / `crowd_bonus_chance` | `0.78` / `0.15` | 别人贴 `㊗` 时跟贴概率及多人围观额外加成 |
-| `[follow_zhu]` | `follow_cooldown_seconds` | `20` | 自动跟祝的独立短冷却（秒） |
-| `[follow_zhu]` | `keyword_follow_chance` | `0.85` | 口语正则命中“跟祝/必须祝”等时的跟贴概率 |
+| `[follow_zhu]` | `auto_follow_chance` / `crowd_bonus_chance` | `0.42` / `0.15` | 别人贴 `㊗` 时跟贴概率及多人围观额外加成 |
+| `[follow_zhu]` | `follow_cooldown_seconds` | `90` | 自动跟祝的独立短冷却（秒） |
+| `[follow_zhu]` | `keyword_follow_chance` | `0.68` | 口语正则命中“跟祝/必须祝”等时的跟贴概率 |
 
 ---
 

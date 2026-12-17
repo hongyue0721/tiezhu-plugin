@@ -336,9 +336,9 @@ async def evaluate_prank_candidate(
                     )
                 if llm_reason:
                     final_reason = llm_reason
-                # 置信度很高时略微抬升命中率，不超过配置概率上限或 0.95
+                # 置信度很高时略微抬升命中率，不改变配置本身为主基调
                 if confidence >= 0.85:
-                    base_prob = min(max(base_prob, 0.95), base_prob + 0.1)
+                    base_prob = min(max(base_prob, 0.95), base_prob + 0.05)
             elif not strong_hit:
                 return PrankDecision(
                     False,

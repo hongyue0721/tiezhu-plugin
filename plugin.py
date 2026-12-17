@@ -45,11 +45,12 @@ from .react_client import (
     ReactCooldownGuard,
     append_react_context,
     call_set_emoji_like,
+    is_already_reacted_error,
     resolve_adapter_api_name,
     resolve_group_stream_id,
 )
 
-PLUGIN_VERSION = "1.0.0"
+PLUGIN_VERSION = "1.0.1"
 _MAX_PENDING_TASKS = 16
 
 
@@ -64,6 +65,7 @@ class ZhuReactPlugin(MaiBotPlugin):
         self._retaliation = RetaliationTracker(max_entries=512)
         self._cooldown = ReactCooldownGuard()
         self._pending_tasks: set[asyncio.Task[Any]] = set()
+        self._group_locks: dict[str, asyncio.Lock] = {}
         self._whitelist_groups: set[str] = set()
         self._blacklist_groups: set[str] = set()
         self._cached_bot_id: str = ""
@@ -93,6 +95,7 @@ class ZhuReactPlugin(MaiBotPlugin):
         if tasks:
             await asyncio.gather(*tasks, return_exceptions=True)
         self._pending_tasks.clear()
+        self._group_locks.clear()
         self._lookup.clear()
         self._retaliation.clear()
         self._cooldown.clear()
@@ -144,6 +147,13 @@ class ZhuReactPlugin(MaiBotPlugin):
     def _adapter_api_name(self, short_name: str) -> str:
         cfg = cast(ZhuReactConfig, self.config)
         return resolve_adapter_api_name(cfg.plugin.adapter_plugin_id, short_name)
+
+    def _get_group_lock(self, scope_key: str) -> asyncio.Lock:
+        lock = self._group_locks.get(scope_key)
+        if lock is None:
+            lock = asyncio.Lock()
+            self._group_locks[scope_key] = lock
+        return lock
 
     def _spawn_task(self, coro: Any) -> None:
         if self._shutting_down or len(self._pending_tasks) >= _MAX_PENDING_TASKS:
@@ -359,21 +369,37 @@ class ZhuReactPlugin(MaiBotPlugin):
     ) -> None:
         cfg = cast(ZhuReactConfig, self.config)
         emoji_id = cfg.plugin.target_emoji_id or ZHU_EMOJI_ID
-        ok, detail = await call_set_emoji_like(
-            ctx=self.ctx,
-            adapter_plugin_id=cfg.plugin.adapter_plugin_id,
-            message_id=target_msg_id,
-            emoji_id=emoji_id,
-            set_like=True,
-        )
-        if not ok:
-            self.ctx.logger.warning(
-                "自动跟祝失败: group=%s msg=%s detail=%s",
-                group_id, target_msg_id, detail,
+        async with self._get_group_lock(f"follow:{group_id}"):
+            can_follow, cd_reason = self._cooldown.is_follow_group_cooled_down(
+                group_id=group_id,
+                follow_cooldown=cfg.follow_zhu.follow_cooldown_seconds,
             )
-            return
+            if not can_follow:
+                self.ctx.logger.debug("并发二次校验跳过跟祝: group=%s msg=%s reason=%s", group_id, target_msg_id, cd_reason)
+                return
 
-        self._cooldown.mark_follow_reacted(group_id=group_id, message_id=target_msg_id)
+            ok, detail = await call_set_emoji_like(
+                ctx=self.ctx,
+                adapter_plugin_id=cfg.plugin.adapter_plugin_id,
+                message_id=target_msg_id,
+                emoji_id=emoji_id,
+                set_like=True,
+            )
+            if not ok:
+                if is_already_reacted_error(detail):
+                    self._cooldown.mark_message_attempted(target_msg_id)
+                    self.ctx.logger.info(
+                        "自动跟祝目标此前已贴过表情，跳过重复动作: group=%s msg=%s",
+                        group_id, target_msg_id,
+                    )
+                    return
+                self.ctx.logger.warning(
+                    "自动跟祝失败: group=%s msg=%s detail=%s",
+                    group_id, target_msg_id, detail,
+                )
+                return
+
+            self._cooldown.mark_follow_reacted(group_id=group_id, message_id=target_msg_id)
         decoded = decode_emoji_id(emoji_id)
         self.ctx.logger.info(
             "自动跟祝 %s 成功: group=%s actor=%s target_msg=%s count=%d p=%.2f",
@@ -491,61 +517,82 @@ class ZhuReactPlugin(MaiBotPlugin):
         is_retaliation: bool,
     ) -> None:
         cfg = cast(ZhuReactConfig, self.config)
-        stream_id = await resolve_group_stream_id(
-            ctx=self.ctx,
-            cooldown_guard=self._cooldown,
-            group_id=group_id,
-            inbound_stream_id=str(message.get("session_id") or "").strip(),
-        )
-        decision = await evaluate_prank_candidate(
-            ctx=self.ctx,
-            cfg=cfg,
-            message=message,
-            stream_id=stream_id,
-            group_id=group_id,
-            sender_name=user_name,
-            is_retaliation=is_retaliation,
-            bot_name=self._bot_name,
-            rng=self._rng,
-        )
-        if not decision.should_react:
-            self.ctx.logger.debug(
-                "旁路贴 ㊗ 跳过: group=%s msg=%s category=%s reason=%s",
-                group_id, message_id, decision.category, decision.reason,
+        async with self._get_group_lock(f"auto:{group_id}"):
+            can_cd, cd_reason = self._cooldown.is_group_or_user_cooled_down(
+                group_id=group_id,
+                user_id=user_id,
+                group_cooldown=cfg.auto_zhu.group_cooldown_seconds,
+                user_cooldown=cfg.auto_zhu.user_cooldown_seconds,
             )
-            return
+            if not can_cd:
+                self.ctx.logger.debug(
+                    "并发二次校验跳过旁路贴 ㊗: group=%s msg=%s reason=%s",
+                    group_id, message_id, cd_reason,
+                )
+                return
 
-        # 口语正则命中“跟祝/祝了”时，优先去跟群里最近被贴 ㊗ 且我还没跟过的原消息
-        target_msg_id = message_id
-        target_owner = user_name
-        _, _, target_snippet = summarize_session_message(message)
-        if decision.category == "follow_phrase":
-            recent_zhu = self._cooldown.get_recent_zhu_target(group_id)
-            if (
-                recent_zhu is not None
-                and not self._cooldown.has_seen_message(recent_zhu.message_id)
-                and not (recent_zhu.snippet and is_serious_or_negative(recent_zhu.snippet))
-            ):
-                target_msg_id = recent_zhu.message_id
-                target_owner = recent_zhu.owner_name
-                target_snippet = recent_zhu.snippet
-
-        emoji_id = cfg.plugin.target_emoji_id or ZHU_EMOJI_ID
-        ok, detail = await call_set_emoji_like(
-            ctx=self.ctx,
-            adapter_plugin_id=cfg.plugin.adapter_plugin_id,
-            message_id=target_msg_id,
-            emoji_id=emoji_id,
-            set_like=True,
-        )
-        if not ok:
-            self.ctx.logger.warning(
-                "旁路贴 ㊗ 失败: group=%s msg=%s detail=%s",
-                group_id, target_msg_id, detail,
+            stream_id = await resolve_group_stream_id(
+                ctx=self.ctx,
+                cooldown_guard=self._cooldown,
+                group_id=group_id,
+                inbound_stream_id=str(message.get("session_id") or "").strip(),
             )
-            return
+            decision = await evaluate_prank_candidate(
+                ctx=self.ctx,
+                cfg=cfg,
+                message=message,
+                stream_id=stream_id,
+                group_id=group_id,
+                sender_name=user_name,
+                is_retaliation=is_retaliation,
+                bot_name=self._bot_name,
+                rng=self._rng,
+            )
+            if not decision.should_react:
+                self.ctx.logger.debug(
+                    "旁路贴 ㊗ 跳过: group=%s msg=%s category=%s reason=%s",
+                    group_id, message_id, decision.category, decision.reason,
+                )
+                return
 
-        self._cooldown.mark_reacted(group_id=group_id, user_id=user_id, message_id=target_msg_id)
+            # 口语正则命中“跟祝/祝了”时，优先去跟群里最近被贴 ㊗ 且我还没跟过的原消息
+            target_msg_id = message_id
+            target_owner = user_name
+            _, _, target_snippet = summarize_session_message(message)
+            if decision.category == "follow_phrase":
+                recent_zhu = self._cooldown.get_recent_zhu_target(group_id)
+                if (
+                    recent_zhu is not None
+                    and not self._cooldown.has_seen_message(recent_zhu.message_id)
+                    and not (recent_zhu.snippet and is_serious_or_negative(recent_zhu.snippet))
+                ):
+                    target_msg_id = recent_zhu.message_id
+                    target_owner = recent_zhu.owner_name
+                    target_snippet = recent_zhu.snippet
+
+            emoji_id = cfg.plugin.target_emoji_id or ZHU_EMOJI_ID
+            ok, detail = await call_set_emoji_like(
+                ctx=self.ctx,
+                adapter_plugin_id=cfg.plugin.adapter_plugin_id,
+                message_id=target_msg_id,
+                emoji_id=emoji_id,
+                set_like=True,
+            )
+            if not ok:
+                if is_already_reacted_error(detail):
+                    self._cooldown.mark_message_attempted(target_msg_id)
+                    self.ctx.logger.info(
+                        "旁路目标此前已贴过表情，跳过重复动作: group=%s msg=%s",
+                        group_id, target_msg_id,
+                    )
+                    return
+                self.ctx.logger.warning(
+                    "旁路贴 ㊗ 失败: group=%s msg=%s detail=%s",
+                    group_id, target_msg_id, detail,
+                )
+                return
+
+            self._cooldown.mark_reacted(group_id=group_id, user_id=user_id, message_id=target_msg_id)
         if is_retaliation:
             self._retaliation.consume(group_id, user_id)
 
@@ -672,6 +719,9 @@ class ZhuReactPlugin(MaiBotPlugin):
             set_like=True,
         )
         if not ok:
+            if is_already_reacted_error(detail):
+                self._cooldown.mark_message_attempted(clean_target_id)
+                return {"success": True, "content": f"{actor_name} 这条消息此前已经贴过 ㊗ 啦"}
             return {"success": False, "content": f"贴 ㊗ 失败：{detail}"}
 
         self._cooldown.mark_reacted(group_id=group_id, user_id=actor_id, message_id=clean_target_id)

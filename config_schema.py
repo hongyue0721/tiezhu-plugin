@@ -107,31 +107,31 @@ class AutoZhuSection(PluginConfigBase):
         description="是否开启旁路观察群聊消息并在恶搞时高概率贴 ㊗",
     )
     prank_chance: float = Field(
-        default=0.68,
+        default=0.35,
         ge=0.0,
         le=1.0,
         description="检测到文本恶搞、整活、立 flag、抽象发言时贴 ㊗ 的概率",
     )
     meme_chance: float = Field(
-        default=0.60,
+        default=0.18,
         ge=0.0,
         le=1.0,
         description="群友发送沙雕/搞笑表情包或整活图片时贴 ㊗ 的概率",
     )
     retaliate_chance: float = Field(
-        default=0.88,
+        default=0.70,
         ge=0.0,
         le=1.0,
         description="对方刚给机器人贴过 ㊗ 后，再次冒泡时反手回贴 ㊗ 的概率",
     )
     group_cooldown_seconds: int = Field(
-        default=35,
+        default=180,
         ge=0,
         le=3600,
         description="同一群内旁路自动贴 ㊗ 的冷却时间（秒）",
     )
     user_cooldown_seconds: int = Field(
-        default=60,
+        default=300,
         ge=0,
         le=3600,
         description="同一群友被旁路自动贴 ㊗ 的最短间隔（秒）",
@@ -183,7 +183,7 @@ class FollowZhuSection(PluginConfigBase):
         description="是否在群友贴 ㊗ 或聊起跟祝时自动概率跟贴 ㊗",
     )
     auto_follow_chance: float = Field(
-        default=0.78,
+        default=0.42,
         ge=0.0,
         le=1.0,
         description="看到别人给消息贴 ㊗ 时，自动跟贴一个 ㊗ 的基础概率",
@@ -195,7 +195,7 @@ class FollowZhuSection(PluginConfigBase):
         description="同一条消息已有 2 人以上贴 ㊗ 时额外增加的凑热闹概率（总概率上限 0.95）",
     )
     follow_cooldown_seconds: int = Field(
-        default=20,
+        default=90,
         ge=0,
         le=3600,
         description="同群两次自动跟祝之间的最短冷却时间（秒）",
@@ -205,7 +205,7 @@ class FollowZhuSection(PluginConfigBase):
         description="当别人给机器人自己发的消息贴 ㊗ 起哄时，是否允许也跟着贴一个自嘲",
     )
     keyword_follow_chance: float = Field(
-        default=0.85,
+        default=0.68,
         ge=0.0,
         le=1.0,
         description="群聊自然口语正则命中『跟祝/祝了/必须祝』等时自动贴 ㊗ 的概率",

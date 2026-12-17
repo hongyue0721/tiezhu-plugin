@@ -31,6 +31,28 @@ class ReactCooldownGuard:
         self._stream_cache: dict[str, tuple[str, float]] = {}
         self._recent_zhu_targets: dict[str, RecentZhuTarget] = {}
 
+    def is_group_or_user_cooled_down(
+        self,
+        *,
+        group_id: str,
+        user_id: str,
+        group_cooldown: int,
+        user_cooldown: int,
+        now: float | None = None,
+    ) -> tuple[bool, str]:
+        """仅检查群级与用户级冷却，供异步任务加锁二次校验复用。"""
+        ts = time.time() if now is None else now
+        self._prune(ts)
+        if group_cooldown > 0:
+            last_g = self._group_last_at.get(group_id, 0.0)
+            if ts - last_g < group_cooldown:
+                return False, f"group_cooldown({ts - last_g:.1f}s/{group_cooldown}s)"
+        if user_cooldown > 0 and user_id:
+            last_u = self._user_last_at.get((group_id, user_id), 0.0)
+            if ts - last_u < user_cooldown:
+                return False, f"user_cooldown({ts - last_u:.1f}s/{user_cooldown}s)"
+        return True, ""
+
     def can_auto_react(
         self,
         *,
@@ -45,15 +67,13 @@ class ReactCooldownGuard:
         self._prune(ts)
         if message_id in self._seen_messages:
             return False, "already_reacted_message"
-        if group_cooldown > 0:
-            last_g = self._group_last_at.get(group_id, 0.0)
-            if ts - last_g < group_cooldown:
-                return False, f"group_cooldown({ts - last_g:.1f}s/{group_cooldown}s)"
-        if user_cooldown > 0 and user_id:
-            last_u = self._user_last_at.get((group_id, user_id), 0.0)
-            if ts - last_u < user_cooldown:
-                return False, f"user_cooldown({ts - last_u:.1f}s/{user_cooldown}s)"
-        return True, ""
+        return self.is_group_or_user_cooled_down(
+            group_id=group_id,
+            user_id=user_id,
+            group_cooldown=group_cooldown,
+            user_cooldown=user_cooldown,
+            now=ts,
+        )
 
     def can_follow_zhu(
         self,
@@ -67,6 +87,22 @@ class ReactCooldownGuard:
         self._prune(ts)
         if not message_id or message_id in self._seen_messages:
             return False, "already_reacted_message"
+        return self.is_follow_group_cooled_down(
+            group_id=group_id,
+            follow_cooldown=follow_cooldown,
+            now=ts,
+        )
+
+    def is_follow_group_cooled_down(
+        self,
+        *,
+        group_id: str,
+        follow_cooldown: int,
+        now: float | None = None,
+    ) -> tuple[bool, str]:
+        """仅检查跟祝群级冷却，供异步任务加锁二次校验复用。"""
+        ts = time.time() if now is None else now
+        self._prune(ts)
         if follow_cooldown > 0 and group_id:
             last_f = self._follow_group_last_at.get(group_id, 0.0)
             if ts - last_f < follow_cooldown:
@@ -183,6 +219,12 @@ def normalize_emoji_id_param(emoji_id: Any) -> int:
     if val <= 0:
         raise ValueError(f"emoji_id 必须大于 0: {emoji_id!r}")
     return val
+
+
+def is_already_reacted_error(detail: str) -> bool:
+    """识别对端返回“已设置过该表情”(OIDB 65002)，按幂等重复处理。"""
+    clean = str(detail or "")
+    return "65002" in clean or "已经设置过该表情" in clean
 
 
 def is_api_call_success(resp: Any) -> tuple[bool, str]:

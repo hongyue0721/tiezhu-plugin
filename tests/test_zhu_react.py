@@ -41,7 +41,7 @@ from zhu_react_plugin.prank_detector import (
     matches_follow_zhu_phrase,
     parse_llm_prank_judgment,
 )
-from zhu_react_plugin.react_client import ReactCooldownGuard, is_api_call_success
+from zhu_react_plugin.react_client import ReactCooldownGuard, is_already_reacted_error, is_api_call_success
 
 
 class _DummyLogger:
@@ -165,7 +165,7 @@ def test_manifest_and_config_valid() -> None:
         raw_cfg = tomllib.load(fh)
     parsed_cfg = ZhuReactConfig.model_validate(raw_cfg)
     assert parsed_cfg.plugin.target_emoji_id == ZHU_EMOJI_ID
-    assert parsed_cfg.auto_zhu.prank_chance == pytest.approx(0.68)
+    assert parsed_cfg.auto_zhu.prank_chance == pytest.approx(0.35)
 
 
 def test_sdk_components_discovered() -> None:
@@ -522,3 +522,57 @@ def test_follow_cooldown_independent() -> None:
     )
     assert ok_auto is False
     assert ok_follow is True
+
+
+def test_concurrent_same_group_respects_cooldown_and_65002_idempotent() -> None:
+    assert is_already_reacted_error("OIDB error 65002 on 0x9082_1: 已经设置过该表情") is True
+    assert is_already_reacted_error("network timeout") is False
+
+    class _SlowLLMCap(_FakeLLMCap):
+        async def generate(self, prompt: str, **kwargs: Any) -> dict[str, Any]:
+            await asyncio.sleep(0.05)
+            return await super().generate(prompt, **kwargs)
+
+    ctx = _make_ctx(group_streams={"90000001": "stream_test_1"})
+    ctx.llm = _SlowLLMCap("{\"should_zhu\": true, \"confidence\": 0.9, \"reason\": \"立flag\"}")
+    cfg = ZhuReactConfig()
+    cfg.auto_zhu.prank_chance = 1.0
+    cfg.auto_zhu.group_cooldown_seconds = 180
+    cfg.auto_zhu.user_cooldown_seconds = 300
+    plugin = _attach_plugin(ctx, cfg)
+
+    async def _run() -> None:
+        m1 = {
+            "account_id": "10000002",
+            "message_id": "concurrent_m1",
+            "platform": "qq",
+            "is_notify": False,
+            "is_command": False,
+            "processed_plain_text": "这把必出金",
+            "raw_message": [{"type": "text", "data": "这把必出金"}],
+            "message_info": {
+                "user_info": {"user_id": "10000001", "user_nickname": "群友A"},
+                "group_info": {"group_id": "90000001", "group_name": "测试"},
+            },
+            "session_id": "stream_test_1",
+        }
+        m2 = {
+            "account_id": "10000002",
+            "message_id": "concurrent_m2",
+            "platform": "qq",
+            "is_notify": False,
+            "is_command": False,
+            "processed_plain_text": "这把也稳了",
+            "raw_message": [{"type": "text", "data": "这把也稳了"}],
+            "message_info": {
+                "user_info": {"user_id": "10000003", "user_nickname": "群友B"},
+                "group_info": {"group_id": "90000001", "group_name": "测试"},
+            },
+            "session_id": "stream_test_1",
+        }
+        await asyncio.gather(plugin.handle_after_process(message=m1), plugin.handle_after_process(message=m2))
+        await asyncio.gather(*list(plugin._pending_tasks))
+
+    asyncio.run(_run())
+    assert len(ctx.api.calls) == 1
+    assert len(ctx.llm.prompts) == 1
