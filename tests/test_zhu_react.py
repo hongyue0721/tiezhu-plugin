@@ -211,6 +211,30 @@ def test_summarize_onebot_payload_real_sticker() -> None:
     assert summary == "[图片][摆烂]"
 
 
+def test_summarize_onebot_payload_at_and_unknown_face() -> None:
+    _, _, seg_summary = summarize_onebot_payload(
+        {
+            "sender": {"user_id": 10000001, "nickname": "群友A"},
+            "message": [
+                {"type": "at", "data": {"qq": "10000002", "name": "麦麦"}},
+                {"type": "text", "data": {"text": " "}},
+                {"type": "at", "data": {"qq": "998877"}},
+                {"type": "face", "data": {"id": ""}},
+                {"type": "at", "data": {"qq": "all"}},
+            ],
+        }
+    )
+    assert seg_summary == "@麦麦 @998877[表情]@全体成员"
+
+    _, _, cq_summary = summarize_onebot_payload(
+        {
+            "sender": {"user_id": 10000001, "nickname": "群友A"},
+            "raw_message": "[CQ:at,qq=10000002,name=小岳] [CQ:at,qq=998877][CQ:face,id=][CQ:at,qq=all]",
+        }
+    )
+    assert cq_summary == "@小岳 @998877[表情]@全体成员"
+
+
 def test_serious_guard_and_local_signals() -> None:
     assert is_serious_or_negative("我发烧住院了很难受") is True
     assert is_serious_or_negative("哈哈哈笑死我了") is False

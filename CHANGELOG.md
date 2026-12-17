@@ -1,5 +1,9 @@
 # 更新日志
 
+## 1.0.3
+
+- 修复 `message_lookup.py` 在解析 CQ 码与 OneBot 消息段中的 `@` 成员名及空 ID QQ 表情时漏加引号导致的 `NameError` / `UnboundLocalError` 隐患，并补充对应回归测试。
+
 ## 1.0.2
 
 - 修复 `zhu_react` 工具缺少目标消息所属群校验的跨群权限与信息泄露隐患：指定 `target_message_id` 时严格核验消息归属当前群（涵盖近期消息、内存缓存、本地消息库与适配器 `get_msg`），跨群、未知归属或私聊消息一律拒绝且不回显摘要。

@@ -50,7 +50,7 @@ from .react_client import (
     resolve_group_stream_id,
 )
 
-PLUGIN_VERSION = "1.0.2"
+PLUGIN_VERSION = "1.0.3"
 _MAX_PENDING_TASKS = 16
 
 

@@ -72,7 +72,8 @@ def _clean_cq_code(raw_text: str) -> str:
             return f"[{name}]"
         if cq_type == "at":
             qq = params.get("qq", "").strip()
-            return "@全体成员" if qq == "all" else f"@{params.get(name) or qq}"
+            at_name = html.unescape(params.get("name", "")).strip()
+            return "@全体成员" if qq == "all" else f"@{at_name or qq}"
         if cq_type == "reply":
             return ""
         if cq_type == "forward":
@@ -126,10 +127,11 @@ def summarize_onebot_payload(payload: Mapping[str, Any]) -> tuple[str, str, str]
                 parts.append(f"[表情包:{summary}]" if summary else "[表情包]")
             elif seg_type == "face":
                 face_id = str(data.get("id") or "").strip()
-                parts.append(f"[{QQ_FACE_DESCRIPTIONS.get(face_id, face_id or 表情)}]")
+                parts.append(f"[{QQ_FACE_DESCRIPTIONS.get(face_id, face_id or '表情')}]")
             elif seg_type == "at":
                 qq = str(data.get("qq") or "").strip()
-                parts.append("@全体成员" if qq == "all" else f"@{data.get(name) or qq}")
+                at_name = str(data.get("name") or "").strip()
+                parts.append("@全体成员" if qq == "all" else f"@{at_name or qq}")
             elif seg_type == "forward":
                 parts.append("[合并转发]")
             elif seg_type == "record":
