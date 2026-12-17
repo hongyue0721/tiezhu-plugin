@@ -576,3 +576,166 @@ def test_concurrent_same_group_respects_cooldown_and_65002_idempotent() -> None:
     asyncio.run(_run())
     assert len(ctx.api.calls) == 1
     assert len(ctx.llm.prompts) == 1
+
+
+def test_zhu_react_rejects_cross_group_cached_and_remote_targets() -> None:
+    async def _api(name: str, kwargs: dict[str, Any]) -> Any:
+        if name == "adapter.napcat.message.get_msg":
+            mid = str(kwargs["message_id"])
+            if mid == "900201":
+                return {
+                    "message_type": "group",
+                    "group_id": 90000002,
+                    "sender": {"user_id": 20000001, "nickname": "群B网友"},
+                    "raw_message": "群B聊天秘密",
+                }
+            if mid == "900301":
+                return {
+                    "message_type": "private",
+                    "sender": {"user_id": 20000002, "nickname": "私聊好友"},
+                    "raw_message": "私聊消息",
+                }
+            if mid == "900109":
+                return {
+                    "message_type": "group",
+                    "group_id": 90000001,
+                    "sender": {"user_id": 10000009, "nickname": "群A老铁"},
+                    "raw_message": "今天必不鸽",
+                }
+            return None
+        return {"status": "ok", "retcode": 0}
+
+    foreign_db_msg = {
+        "message_id": "msg_b_db",
+        "is_notify": False,
+        "session_id": "stream_b",
+        "processed_plain_text": "群B数据库隐私内容",
+        "message_info": {
+            "user_info": {"user_id": "20000003", "user_nickname": "群B路人"},
+            "group_info": {"group_id": "90000002", "group_name": "群B"},
+        },
+    }
+    group_a_recent = [
+        {
+            "message_id": "msg_a_1",
+            "is_notify": False,
+            "session_id": "stream_a",
+            "processed_plain_text": "大家好呀",
+            "message_info": {
+                "user_info": {"user_id": "10000001", "user_nickname": "群A甲"},
+                "group_info": {"group_id": "90000001", "group_name": "群A"},
+            },
+        }
+    ]
+    ctx = _make_ctx(
+        api_handler=_api,
+        by_id={"msg_b_db": foreign_db_msg},
+        recent=group_a_recent,
+        group_streams={"90000001": "stream_a", "90000002": "stream_b"},
+    )
+    plugin = _attach_plugin(ctx)
+
+    async def _run() -> None:
+        # 1) 群 B 入站消息进入全局缓存
+        await plugin.handle_before_process(
+            message={
+                "account_id": "10000002",
+                "message_id": "msg_b_cached",
+                "platform": "qq",
+                "is_notify": False,
+                "processed_plain_text": "群B机密暗号",
+                "message_info": {
+                    "user_info": {"user_id": "20000001", "user_nickname": "群B大侠"},
+                    "group_info": {"group_id": "90000002", "group_name": "群B"},
+                },
+                "session_id": "stream_b",
+            }
+        )
+
+        # 群 A 诱导传入群 B 缓存消息 ID -> 必须拒绝且不得泄露摘要/触发 API
+        res_cached = await plugin.handle_zhu_react(
+            target_message_id="msg_b_cached",
+            reason="恶搞",
+            group_id="90000001",
+            stream_id="stream_a",
+        )
+        assert res_cached["success"] is False
+        assert "不属于当前群" in res_cached["content"]
+        assert "群B机密暗号" not in res_cached["content"]
+        assert "群B大侠" not in res_cached["content"]
+
+        # resolve_target_summary 同样不能把群 B 缓存回显给群 A
+        cross_summary = await plugin._lookup.resolve_target_summary(
+            ctx=ctx,
+            adapter_api_resolver=plugin._adapter_api_name,
+            message_id="msg_b_cached",
+            stream_id="stream_a",
+            group_id="90000001",
+            bot_id="10000002",
+        )
+        assert cross_summary is None
+
+        # 2) 未缓存的跨群 DB 消息 -> 拒绝且不回显摘要
+        res_db = await plugin.handle_zhu_react(
+            target_message_id="msg_b_db",
+            reason="恶搞",
+            group_id="90000001",
+            stream_id="stream_a",
+        )
+        assert res_db["success"] is False
+        assert "群B数据库隐私内容" not in res_db["content"]
+        assert "群B路人" not in res_db["content"]
+
+        # 3) 仅存在于适配器的群 B 消息 / 私聊消息 / 不存在消息 -> 一律拒绝，且不得污染缓存
+        res_api_foreign = await plugin.handle_zhu_react(
+            target_message_id="900201",
+            group_id="90000001",
+            stream_id="stream_a",
+        )
+        assert res_api_foreign["success"] is False
+        assert "群B聊天秘密" not in res_api_foreign["content"]
+        assert plugin._lookup.get_cached("900201") is None
+
+        res_private = await plugin.handle_zhu_react(
+            target_message_id="900301",
+            group_id="90000001",
+            stream_id="stream_a",
+        )
+        assert res_private["success"] is False
+
+        res_unknown = await plugin.handle_zhu_react(
+            target_message_id="99999999",
+            group_id="90000001",
+            stream_id="stream_a",
+        )
+        assert res_unknown["success"] is False
+
+        # 4) 伪造与当前会话不一致的 group_id 参数 -> 拒绝
+        res_spoofed = await plugin.handle_zhu_react(
+            target_message_id="msg_b_cached",
+            group_id="90000002",
+            stream_id="stream_a",
+        )
+        assert res_spoofed["success"] is False
+
+        # 校验以上全部非法调用均未触发任何贴表情或上下文写入
+        like_calls = [c for c in ctx.api.calls if c[0] == "adapter.napcat.message.set_msg_emoji_like"]
+        assert like_calls == []
+        assert ctx.maisaka.context.appends == []
+
+        # 5) 合法同群历史消息经 get_msg 确认归属当前群 90000001 -> 正常放行贴 ㊗
+        res_same_group = await plugin.handle_zhu_react(
+            target_message_id="900109",
+            reason="立flag了",
+            group_id="90000001",
+            stream_id="stream_a",
+        )
+        assert res_same_group["success"] is True
+        assert "群A老铁" in res_same_group["content"]
+        assert "今天必不鸽" in res_same_group["content"]
+        like_calls_after = [c for c in ctx.api.calls if c[0] == "adapter.napcat.message.set_msg_emoji_like"]
+        assert like_calls_after == [
+            ("adapter.napcat.message.set_msg_emoji_like", {"message_id": 900109, "emoji_id": 12951, "set": True})
+        ]
+
+    asyncio.run(_run())

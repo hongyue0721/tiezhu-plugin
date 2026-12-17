@@ -50,7 +50,7 @@ from .react_client import (
     resolve_group_stream_id,
 )
 
-PLUGIN_VERSION = "1.0.1"
+PLUGIN_VERSION = "1.0.2"
 _MAX_PENDING_TASKS = 16
 
 
@@ -614,6 +614,87 @@ class ZhuReactPlugin(MaiBotPlugin):
 
     # ===== 链路 C：Maisaka 主动贴 ㊗ 工具 =====
 
+    async def _resolve_tool_group_context(
+        self,
+        *,
+        stream_id: str,
+        group_id: str,
+    ) -> tuple[str, str, list[Mapping[str, Any]], str | None]:
+        """解析并交叉核验工具调用所属的群与会话，防止上下文参数错配。"""
+        effective_sid = stream_id
+        effective_gid = group_id
+        if not effective_sid and effective_gid:
+            effective_sid = await resolve_group_stream_id(
+                ctx=self.ctx,
+                cooldown_guard=self._cooldown,
+                group_id=effective_gid,
+                inbound_stream_id="",
+            )
+
+        recent_messages: list[Mapping[str, Any]] = []
+        if effective_sid:
+            try:
+                recent_resp = await asyncio.wait_for(
+                    self.ctx.message.get_recent(chat_id=effective_sid, limit=15),
+                    timeout=3.0,
+                )
+                if isinstance(recent_resp, Mapping) and isinstance(recent_resp.get("messages"), list):
+                    recent_messages = [
+                        item for item in recent_resp["messages"] if isinstance(item, Mapping)
+                    ]
+            except Exception:
+                self.ctx.logger.debug("zhu_react 获取近期消息失败 stream=%s", effective_sid, exc_info=True)
+
+        recent_gids = {
+            gid for gid in (extract_group_id(item) for item in recent_messages) if gid
+        }
+        if effective_gid:
+            if any(gid != effective_gid for gid in recent_gids):
+                return "", "", [], "当前会话与群聊归属不一致，已拒绝贴 ㊗"
+            if stream_id:
+                canonical_sid = await resolve_group_stream_id(
+                    ctx=self.ctx,
+                    cooldown_guard=self._cooldown,
+                    group_id=effective_gid,
+                    inbound_stream_id="",
+                )
+                if canonical_sid and canonical_sid != stream_id:
+                    return "", "", [], "当前会话与群聊归属不一致，已拒绝贴 ㊗"
+        elif len(recent_gids) == 1:
+            effective_gid = next(iter(recent_gids))
+        elif len(recent_gids) > 1:
+            return "", "", [], "当前会话群归属不明确，已拒绝贴 ㊗"
+
+        if not effective_gid:
+            return "", "", [], "未识别到群聊信息，无法贴 ㊗"
+        if not self._is_group_allowed(effective_gid):
+            return "", "", [], "当前群未启用 ㊗ 贴表情"
+        return effective_gid, effective_sid, recent_messages, None
+
+    def _pick_latest_react_target(
+        self,
+        recent_messages: list[Mapping[str, Any]],
+        *,
+        group_id: str,
+        stream_id: str,
+    ) -> tuple[str, str, str, str]:
+        """当工具未指定 target_message_id 时，从当前群近期消息挑一条非本人普通消息。"""
+        for item in reversed(recent_messages):
+            mid = str(item.get("message_id") or "").strip()
+            if not mid or mid.startswith("qq-notice-") or item.get("is_notify"):
+                continue
+            item_gid = extract_group_id(item)
+            item_sid = str(item.get("session_id") or "").strip()
+            if (item_gid and item_gid != group_id) or (stream_id and item_sid and item_sid != stream_id):
+                continue
+            if not item_gid and not stream_id:
+                continue
+            uid, uname, txt = summarize_session_message(item)
+            if self._is_self_message(item, uid):
+                continue
+            return mid, uid, uname, txt
+        return "", "", "群友", ""
+
     @Tool(
         "zhu_react",
         brief_description="给群聊消息贴一个 ㊗ 表情，表达恶搞、起哄、跟祝或给抽象整活盖章",
@@ -653,62 +734,52 @@ class ZhuReactPlugin(MaiBotPlugin):
         if not cfg.plugin.enabled:
             return {"success": False, "content": "㊗ 贴表情插件未启用"}
 
-        stream_id = str(kwargs.get("stream_id") or kwargs.get("chat_id") or "").strip()
-        group_id = str(kwargs.get("group_id") or "").strip()
+        raw_stream_id = str(kwargs.get("stream_id") or kwargs.get("chat_id") or "").strip()
+        raw_group_id = str(kwargs.get("group_id") or "").strip()
+        group_id, stream_id, recent_messages, err = await self._resolve_tool_group_context(
+            stream_id=raw_stream_id,
+            group_id=raw_group_id,
+        )
+        if err:
+            return {"success": False, "content": err}
+
         clean_target_id = str(target_message_id or "").strip()
         actor_name = "群友"
         actor_id = ""
         snippet = ""
 
-        recent_messages: list[Mapping[str, Any]] = []
-        if stream_id:
-            try:
-                recent_resp = await asyncio.wait_for(
-                    self.ctx.message.get_recent(chat_id=stream_id, limit=15),
-                    timeout=3.0,
-                )
-                if isinstance(recent_resp, Mapping) and isinstance(recent_resp.get("messages"), list):
-                    recent_messages = [
-                        item for item in recent_resp["messages"] if isinstance(item, Mapping)
-                    ]
-            except Exception:
-                self.ctx.logger.debug("zhu_react 获取近期消息失败 stream=%s", stream_id, exc_info=True)
-
         if clean_target_id:
-            for item in reversed(recent_messages):
-                if str(item.get("message_id") or "").strip() == clean_target_id:
-                    if not group_id:
-                        group_id = extract_group_id(item)
-                    actor_id, actor_name, snippet = summarize_session_message(item)
-                    break
-            if not snippet:
-                cached = self._lookup.get_cached(clean_target_id)
-                if cached is not None:
-                    group_id = group_id or cached.group_id
-                    actor_id = actor_id or cached.sender_id
-                    actor_name = cached.sender_name or actor_name
-                    snippet = cached.summary
+            verdict = await self._lookup.verify_group_target(
+                ctx=self.ctx,
+                adapter_api_resolver=self._adapter_api_name,
+                message_id=clean_target_id,
+                group_id=group_id,
+                stream_id=stream_id,
+                recent_messages=recent_messages,
+                bot_id=self._cached_bot_id,
+                timeout_seconds=cfg.notice_rewrite.lookup_timeout_seconds,
+            )
+            if not verdict.verified:
+                self.ctx.logger.warning(
+                    "zhu_react 目标消息群归属校验拒绝: group=%s stream=%s target_msg=%s reason=%s",
+                    group_id,
+                    stream_id,
+                    clean_target_id,
+                    verdict.reason,
+                )
+                return {"success": False, "content": verdict.reason}
+            if verdict.summary is not None:
+                actor_id = verdict.summary.sender_id
+                actor_name = verdict.summary.sender_name or actor_name
+                snippet = verdict.summary.summary
         else:
-            for item in reversed(recent_messages):
-                mid = str(item.get("message_id") or "").strip()
-                if not mid or mid.startswith("qq-notice-") or item.get("is_notify"):
-                    continue
-                uid, uname, txt = summarize_session_message(item)
-                if self._is_self_message(item, uid):
-                    continue
-                clean_target_id = mid
-                group_id = group_id or extract_group_id(item)
-                actor_id = uid
-                actor_name = uname
-                snippet = txt
-                break
-
-        if not group_id:
-            return {"success": False, "content": "未识别到群聊信息，无法贴 ㊗"}
-        if not self._is_group_allowed(group_id):
-            return {"success": False, "content": "当前群未启用 ㊗ 贴表情"}
-        if not clean_target_id:
-            return {"success": False, "content": "未找到可贴 ㊗ 的目标消息 ID"}
+            clean_target_id, actor_id, actor_name, snippet = self._pick_latest_react_target(
+                recent_messages,
+                group_id=group_id,
+                stream_id=stream_id,
+            )
+            if not clean_target_id:
+                return {"success": False, "content": "未找到可贴 ㊗ 的目标消息 ID"}
 
         emoji_id = cfg.plugin.target_emoji_id or ZHU_EMOJI_ID
         ok, detail = await call_set_emoji_like(
